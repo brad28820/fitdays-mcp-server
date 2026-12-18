@@ -12,10 +12,13 @@ FROM node:22-slim
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=8000
+ENV FITDAYS_SESSION_FILE=/data/session.json
 
 COPY --from=build /app/package.json ./package.json
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
+
+RUN mkdir -p /data && chown node:node /data
 
 USER node
 EXPOSE 8000
