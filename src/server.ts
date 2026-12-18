@@ -5,6 +5,7 @@ import { z } from 'zod'
 
 import type { FitDaysSession } from './fitdays.js'
 
+import { summarizeDevice } from './summaries/device-summary.js'
 import { summarizeUser } from './summaries/user-summary.js'
 import { summarizeWeight } from './summaries/weight-summary.js'
 
@@ -27,65 +28,19 @@ const getDateStringInTimezone = (date: Date, timeZone: string): string => {
   return `${year}-${month}-${day}`
 }
 
-const getTimezoneOffsetMs = (date: Date, timeZone: string): number => {
-  const parts = new Intl.DateTimeFormat('en-US', {
-    day: '2-digit',
-    hour: '2-digit',
-    hour12: false,
-    minute: '2-digit',
-    month: '2-digit',
-    second: '2-digit',
-    timeZone,
-    year: 'numeric',
-  }).formatToParts(date)
-  const get = (type: string): number => Number(parts.find((p) => p.type === type)?.value ?? '0')
-  const asUtc = Date.UTC(
-    get('year'),
-    get('month') - 1,
-    get('day'),
-    get('hour') === 24 ? 0 : get('hour'),
-    get('minute'),
-    get('second'),
-  )
-  return asUtc - date.getTime()
-}
+const cacheDescriptionLine = 'Data is fetched lazily when no valid cache exists and stored in a global cache shared by all tools for 5 minutes; subsequent queries use that cached snapshot until it expires. Use `refresh_sync` if you are within the 5-minute cache window and fresher data is required.'
 
-const getDayBoundsUnixSeconds = (
-  dateStr: string,
-  timeZone: string,
-): { endSec: number, startSec: number } => {
-  const [y, m, d] = dateStr.split('-').map(Number)
-  const approxStart = new Date(Date.UTC(y, m - 1, d, 0, 0, 0))
-  const startOffset = getTimezoneOffsetMs(approxStart, timeZone)
-  const startMs = approxStart.getTime() - startOffset
-
-  const approxEnd = new Date(Date.UTC(y, m - 1, d, 23, 59, 59))
-  const endOffset = getTimezoneOffsetMs(approxEnd, timeZone)
-  const endMs = approxEnd.getTime() - endOffset
-
-  return {
-    endSec: Math.floor(endMs / 1000),
-    startSec: Math.floor(startMs / 1000),
-  }
-}
-
-const extensionDataDescriptionLines = [
-  '`ext_data` contains the measured person\'s context and FitDays reference values for interpreting the weight metrics. Treat these as informational rather than authoritative, and adjust them to the person\'s actual situation.',
-  'Context fields describe the person and measurement state, including `age`, `height`, `sex` (`female` or `male`), and `onlyMeasureWeight` (whether the record contains weight only).',
-  'Range and standard fields provide reference targets: `Min` and `Max` define the reference range, while `Standard` is the recommended value. They include body-fat mass, body-fat percentage, BMI, basal metabolic rate, bone mass, muscle mass, skeletal muscle mass, protein mass, water mass, and weight fields.',
-  'Control fields indicate the suggested adjustment toward the corresponding `Standard` value, including `bfmControl` (body-fat mass), `ffmControl` (fat-free mass), and `weightControl` (weight).',
-  'Fat-free-mass reference fields provide the recommended fat-free mass, including `ffmStandard`.',
-  'Index fields provide skeletal-muscle indexing, including `smi` (skeletal muscle index).',
-  'Classification fields describe body-composition status, including `bodyScore`, `bodyType`, and `obesityDegree`.',
-  'Target fields describe target body-composition values, including `targetWeight`, `targetBodyfatMass`, and `targetSMMMass`; unavailable target-mass values are `null`.',
-  'Device fields identify the source device, including `deviceModelExt`, `deviceNameExt`, and `deviceSoftwareVer`.',
+const weightDescriptionLines = [
+  'Each measurement contains `record_id`, `account_user_id` (the profile measured), `device_id`, `measured_at` (ISO 8601 timestamp), `measured_time` (Unix-seconds timestamp), `weight_kg`, `weight_lb`, and `body_composition`.',
+  '`body_composition` is `null` for weight-only measurements. Otherwise it contains `bmi`, `body_fat_pct`, `fat_mass_kg`, `lean_body_mass_kg`, `muscle_pct`, `muscle_mass_kg`, `skeletal_muscle_pct`, `skeletal_muscle_mass_kg`, `body_water_pct`, `body_water_kg`, `protein_pct`, `protein_mass_kg`, `subcutaneous_fat_pct`, `subcutaneous_fat_mass_kg`, `visceral_fat_index`, `bone_mass_kg`, `bmr_kcal` (basal metabolic rate), `body_age`, `body_score` (FitDays score out of 100), `body_type` (FitDays classification such as `Balanced` or `Obese`), and `obesity_degree_pct` (weight as a percentage of the FitDays standard weight).',
+  'FitDays values are estimates from a bioimpedance scale; treat them as informational rather than authoritative.',
 ] as const
 
 export const buildServer = (session: FitDaysSession): McpServer => {
   const server = new McpServer(
     {
       name: 'fitdays-mcp-server',
-      version: '1.2.1',
+      version: '2.0.1',
     },
     {
       instructions: joinDescriptionLines([
@@ -103,41 +58,33 @@ export const buildServer = (session: FitDaysSession): McpServer => {
     {
       description: joinDescriptionLines([
         'Fetch all body-composition / weight measurements for a single calendar day (defaults to today in America/Chicago or FITDAYS_TIMEZONE) in one call.',
-        'Returns `date`, `timezone`, `count`, `has_weigh_in` (boolean), `latest` (the most recent weigh-in for that day with full `ext_data`, or `null` if none), and `weigh_ins` (all weigh-ins for that day ordered newest first).',
-        'By default forces a fresh sync (`refresh: true`) and excludes deleted records (`include_deleted: false`) while including full `ext_data` (`include_ext_data: true`).',
-        ...extensionDataDescriptionLines,
+        'Returns `date`, `timezone`, `count`, `has_weigh_in` (boolean), `latest` (the most recent weigh-in for that day, or `null` if none), and `weigh_ins` (all weigh-ins for that day ordered newest first).',
+        'By default forces a fresh sync (`refresh: true`).',
+        ...weightDescriptionLines,
       ]),
       inputSchema: {
+        account_user_id: z.string().optional()
+          .describe('Optional profile id resolved by `list_users`. Omit to include all profiles on the account.'),
         date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional()
           .describe('Calendar date in YYYY-MM-DD format. Defaults to today in the configured timezone.'),
-        include_deleted: z.boolean().optional()
-          .describe('Include records with `is_deleted: 1`. Default: false.'),
-        include_ext_data: z.boolean().optional()
-          .describe('Include the `ext_data` reference/context object. Default: true.'),
         refresh: z.boolean().optional()
           .describe('Force-refresh from FitDays before reading. Default: true.'),
-        suid: z.number().int().optional()
-          .describe('Optional sub-user id. Omit to include all users on the account.'),
         timezone: z.string().optional()
           .describe('IANA timezone name (e.g. America/Chicago). Defaults to FITDAYS_TIMEZONE or America/Chicago.'),
       },
       title: 'Today\'s weigh-ins',
     },
-    async ({ date, include_deleted, include_ext_data, refresh, suid, timezone }) => {
+    async ({ account_user_id, date, refresh, timezone }) => {
       const tz = timezone ?? process.env.FITDAYS_TIMEZONE ?? 'America/Chicago'
       const targetDate = date ?? getDateStringInTimezone(new Date(), tz)
-      const { endSec, startSec } = getDayBoundsUnixSeconds(targetDate, tz)
-      const includeDeleted = include_deleted ?? false
-      const includeExtensionData = include_ext_data ?? true
       const forceRefresh = refresh ?? true
 
-      const data = await session.getSync(forceRefresh)
-      const weighIns = data.weight_list
-        .filter((r) => includeDeleted || r.is_deleted === 0)
-        .filter((r) => suid === undefined || r.suid === suid)
-        .filter((r) => r.measured_time >= startSec && r.measured_time <= endSec)
-        .sort((a, b) => b.measured_time - a.measured_time)
-        .map((r) => summarizeWeight(r, includeExtensionData))
+      const snapshot = await session.getSnapshot(forceRefresh)
+      const weighIns = snapshot.weights
+        .filter((record) => account_user_id === undefined || record.accountUserId === account_user_id)
+        .filter((record) => getDateStringInTimezone(new Date(record.dataAt * 1000), tz) === targetDate)
+        .toSorted((a, b) => b.dataAt - a.dataAt)
+        .map(summarizeWeight)
 
       return json({
         count: weighIns.length,
@@ -154,16 +101,17 @@ export const buildServer = (session: FitDaysSession): McpServer => {
     'list_users',
     {
       description: joinDescriptionLines([
-        'List the sub-users (people) registered under the FitDays account.',
-        'Each user has a unique and stable `suid`, used by other tools to query data for that user.',
-        'Returns a list where each entry contains `nickname`, `sex` (`male` or `female`, biological sex), `birthday`, `height_cm`, `target_weight_kg` (user-set target weight), `suid`, and `uid` (account uid).',
+        'List the profiles (people) registered under the FitDays account.',
+        'Each profile has a unique and stable `account_user_id`, used by other tools to query data for that person. You may save it in memory for future queries.',
+        'If a required `account_user_id` is not already known, call this tool first and use known user information to identify the correct profile; `is_active` marks the profile currently selected in the FitDays app.',
+        'Returns a list where each entry contains `account_user_id`, `nickname`, `is_admin` (the account owner), `is_active`, and `height_cm` (latest recorded height, or `null`).',
       ]),
       inputSchema: {},
       title: 'List FitDays users',
     },
     async () => {
-      const data = await session.getSync()
-      return json(data.users.filter((u) => u.is_deleted === 0).map(summarizeUser))
+      const snapshot = await session.getSnapshot()
+      return json(snapshot.users.map((user) => summarizeUser(user, snapshot.account.activeAccountUserId, snapshot.heights)))
     },
   )
 
@@ -172,20 +120,14 @@ export const buildServer = (session: FitDaysSession): McpServer => {
     {
       description: joinDescriptionLines([
         'List the devices bound to the FitDays account.',
-        'Returns `device_id` (FitDays device identifier), `name`, `model`, `mac` (MAC address), and `firmware_ver` (firmware version) for each device.',
+        'Returns `device_id` (FitDays device identifier, matching `device_id` on measurements), `name`, `model`, `mac` (MAC address), `firmware_ver` (firmware version, or `null`), and `bound_at` (ISO 8601 timestamp) for each device.',
       ]),
       inputSchema: {},
       title: 'List FitDays devices',
     },
     async () => {
-      const data = await session.getSync()
-      return json(data.devices.map((d) => ({
-        device_id: d.device_id,
-        firmware_ver: d.firmware_ver,
-        mac: d.mac,
-        model: d.model,
-        name: d.name,
-      })))
+      const snapshot = await session.getSnapshot()
+      return json(snapshot.devices.map(summarizeDevice))
     },
   )
 
@@ -193,40 +135,32 @@ export const buildServer = (session: FitDaysSession): McpServer => {
     'get_weight_history',
     {
       description: joinDescriptionLines([
-        'Return body-composition / weight measurements, optionally filtered by sub-user (`suid`) and time window.',
-        'Data is fetched lazily when no valid cache exists and stored in a global cache shared by all tools for 5 minutes; subsequent queries use that cached snapshot until it expires. Use `refresh_sync` if you are within the 5-minute cache window and fresher data is required.',
-        'Returns a list ordered newest first. Each measurement contains `weight_kg`, `weight_lb`, `bmi`, `bfr_pct` (body fat percentage), `rom_pct` (muscle percentage), `rosm_pct` (skeletal muscle percentage), `vwc_pct` (body water percentage), `pp_pct` (protein percentage), `sfr_pct` (subcutaneous fat percentage), `uvi` (visceral fat index), `bm_kg` (bone mass), `bmr_kcal` (basal metabolic rate), `bodyage` (body age), `measured_at` (ISO 8601 timestamp), `measured_time` (Unix-seconds timestamp), `data_id`, `suid`, `uid`, and `is_deleted`. Set `include_ext_data: true` to also return `ext_data` for each record.',
-        ...extensionDataDescriptionLines,
-        'By default includes tombstoned records (`is_deleted: 1`); set `include_deleted: false` to hide them.',
+        'Return body-composition / weight measurements, optionally filtered by profile (`account_user_id`) and time window.',
+        cacheDescriptionLine,
+        'Returns a list ordered newest first.',
+        ...weightDescriptionLines,
       ]),
       inputSchema: {
-        include_deleted: z.boolean().optional()
-          .describe('Include records with `is_deleted: 1` (server-side tombstones). Default: true.'),
-        include_ext_data: z.boolean().optional()
-          .describe('Include the `ext_data` reference/context object on each record. Leave it off when only the measurements are needed, such as for plotting trends. Default: false.'),
+        account_user_id: z.string().optional()
+          .describe('Profile id resolved by `list_users`. Omit to return records for all profiles.'),
         limit: z.number().int().positive().max(1000).optional()
           .describe('Maximum number of records (newest first). Default: 100.'),
         since: z.number().int().nonnegative().optional()
           .describe('Only include records measured at or after this unix-seconds timestamp.'),
-        suid: z.number().int().optional()
-          .describe('Sub-user id resolved by `list_users`. Omit to return records for all users.'),
         until: z.number().int().nonnegative().optional()
           .describe('Only include records measured at or before this unix-seconds timestamp.'),
       },
       title: 'Weight history',
     },
-    async ({ include_deleted, include_ext_data, limit, since, suid, until }) => {
-      const includeDeleted = include_deleted ?? true
-      const includeExtensionData = include_ext_data ?? false
-      const data = await session.getSync()
-      const records = data.weight_list
-        .filter((r) => includeDeleted || r.is_deleted === 0)
-        .filter((r) => suid === undefined || r.suid === suid)
-        .filter((r) => since === undefined || r.measured_time >= since)
-        .filter((r) => until === undefined || r.measured_time <= until)
-        .sort((a, b) => b.measured_time - a.measured_time)
+    async ({ account_user_id, limit, since, until }) => {
+      const snapshot = await session.getSnapshot()
+      const records = snapshot.weights
+        .filter((record) => account_user_id === undefined || record.accountUserId === account_user_id)
+        .filter((record) => since === undefined || record.dataAt >= since)
+        .filter((record) => until === undefined || record.dataAt <= until)
+        .toSorted((a, b) => b.dataAt - a.dataAt)
         .slice(0, limit ?? 100)
-        .map((weightRecord) => summarizeWeight(weightRecord, includeExtensionData))
+        .map(summarizeWeight)
       return json(records)
     },
   )
@@ -235,33 +169,23 @@ export const buildServer = (session: FitDaysSession): McpServer => {
     'get_latest_weight',
     {
       description: joinDescriptionLines([
-        'Return the most recent body-composition / weight measurement in the current global cache, optionally for a single sub-user (`suid`).',
-        'Data is fetched lazily when no valid cache exists and stored in a global cache shared by all tools for 5 minutes; subsequent queries use that cached snapshot until it expires. Use `refresh_sync` if you are within the 5-minute cache window and fresher data is required.',
-        'Returns exactly one measurement containing `weight_kg`, `weight_lb`, `bmi`, `bfr_pct` (body fat percentage), `rom_pct` (muscle percentage), `rosm_pct` (skeletal muscle percentage), `vwc_pct` (body water percentage), `pp_pct` (protein percentage), `sfr_pct` (subcutaneous fat percentage), `uvi` (visceral fat index), `bm_kg` (bone mass), `bmr_kcal` (basal metabolic rate), `bodyage` (body age), `measured_at` (ISO 8601 timestamp), `measured_time` (Unix-seconds timestamp), `data_id`, `suid`, `uid`, `is_deleted`, and `ext_data`, or `null` if no matching measurement exists.',
-        ...extensionDataDescriptionLines,
-        'By default ignores tombstoned records (`is_deleted: 1`).',
+        'Return the most recent body-composition / weight measurement in the current global cache, optionally for a single profile (`account_user_id`).',
+        cacheDescriptionLine,
+        'Returns exactly one measurement, or `null` if no matching measurement exists.',
+        ...weightDescriptionLines,
       ]),
       inputSchema: {
-        include_deleted: z.boolean().optional()
-          .describe('Include records with `is_deleted: 1`. Default: false.'),
-        include_ext_data: z.boolean().optional()
-          .describe('Include the `ext_data` reference/context object. Set to false to omit it. Default: true.'),
-        suid: z.number().int().optional()
-          .describe('Sub-user id resolved by `list_users`. Omit to return the latest record across all users.'),
+        account_user_id: z.string().optional()
+          .describe('Profile id resolved by `list_users`. Omit to return the latest record across all profiles.'),
       },
       title: 'Latest weight',
     },
-    async ({ include_deleted, include_ext_data, suid }) => {
-      const includeDeleted = include_deleted ?? false
-      const includeExtensionData = include_ext_data ?? true
-      const data = await session.getSync()
-      const latest = data.weight_list
-        .filter((r) => includeDeleted || r.is_deleted === 0)
-        .filter((r) => suid === undefined || r.suid === suid)
-        .reduce<null | WeightRecord>((acc, r) => {
-          return acc === null || r.measured_time > acc.measured_time ? r : acc
-        }, null)
-      return json(latest ? summarizeWeight(latest, includeExtensionData) : null)
+    async ({ account_user_id }) => {
+      const snapshot = await session.getSnapshot()
+      const latest = snapshot.weights
+        .filter((record) => account_user_id === undefined || record.accountUserId === account_user_id)
+        .reduce<null | WeightRecord>((acc, record) => acc === null || record.dataAt > acc.dataAt ? record : acc, null)
+      return json(latest ? summarizeWeight(latest) : null)
     },
   )
 
@@ -270,24 +194,21 @@ export const buildServer = (session: FitDaysSession): McpServer => {
     {
       description: joinDescriptionLines([
         'Force-refresh the global FitDays cache shared by all tools.',
-        'FitDays data is loaded lazily: the first tool call that needs synchronized account data fetches a fresh snapshot and stores it in the global cache for 5 minutes.',
-        'Returns synchronized record counts for `devices`, `users`, `height_records`, and `weight_records` (`active`, `deleted`, `total`).',
+        'FitDays data is loaded lazily: the first tool call that needs account data fetches a fresh snapshot and stores it in the global cache for 5 minutes. This includes measurement queries such as `get_latest_weight` and `get_weight_history`, as well as account-data queries such as `list_users` and `list_devices`.',
+        'Subsequent tool calls within that 5-minute window reuse the same cached snapshot. Use this tool when fresher data is required before the cache expires, such as after a recent measurement, deletion, user change, or device change.',
+        'A full resync transfers every measurement of the account; avoid unnecessary refreshes.',
+        'Returns record counts for `devices`, `users`, `height_records`, and `weight_records`.',
       ]),
       inputSchema: {},
       title: 'Refresh sync cache',
     },
     async () => {
-      const data = await session.getSync(true)
-      const activeWeight = data.weight_list.filter((r) => r.is_deleted === 0).length
+      const snapshot = await session.getSnapshot(true)
       return json({
-        devices: data.devices.length,
-        height_records: data.height_list.length,
-        users: data.users.length,
-        weight_records: {
-          active: activeWeight,
-          deleted: data.weight_list.length - activeWeight,
-          total: data.weight_list.length,
-        },
+        devices: snapshot.devices.length,
+        height_records: snapshot.heights.length,
+        users: snapshot.users.length,
+        weight_records: snapshot.weights.length,
       })
     },
   )
