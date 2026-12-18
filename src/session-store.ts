@@ -1,6 +1,6 @@
 import type { Session } from 'fitdays-api'
 
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 
 /**
@@ -10,6 +10,17 @@ import { dirname } from 'node:path'
  */
 export class SessionStore {
   constructor(private readonly filePath?: string) {}
+
+  public clear = async (): Promise<void> => {
+    if (!this.filePath) return
+    try {
+      await unlink(this.filePath)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        console.error(`[warn] Failed to delete the stored FitDays session: ${String(error)}`)
+      }
+    }
+  }
 
   public load = async (): Promise<null | Session> => {
     if (!this.filePath) return null

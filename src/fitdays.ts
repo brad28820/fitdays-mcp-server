@@ -17,14 +17,17 @@ export type FitDaysSnapshot = {
 /** Loads the account data through one shared FitDays session and caches it for a few minutes. */
 export class FitDaysSession {
   private cache: null | { fetchedAt: number, snapshot: FitDaysSnapshot } = null
+  private client: FitDaysClient
   private snapshotPromise: null | Promise<FitDaysSnapshot> = null
 
   constructor(
     private readonly email: string,
     private readonly password: string,
-    private readonly client: FitDaysClient,
+    private readonly createClient: () => FitDaysClient,
     private readonly store: SessionStore,
-  ) {}
+  ) {
+    this.client = this.createClient()
+  }
 
   public getSnapshot = async (force = false): Promise<FitDaysSnapshot> => {
     if (!force && this.cache && Date.now() - this.cache.fetchedAt < SNAPSHOT_TTL_MS) {
@@ -44,8 +47,10 @@ export class FitDaysSession {
     try {
       snapshot = await this.loadSnapshot()
     } catch (error) {
-      if (!isSessionRejected(error)) throw error
-      await this.recoverSession()
+      if (!isRecoverableSessionError(error)) throw error
+      const reason = error instanceof Error ? error.message : String(error)
+      console.error(`[warn] FitDays session invalid (${reason}); deleting stored session, resetting client, and retrying once`)
+      await this.resetAndRelogin()
       snapshot = await this.loadSnapshot()
     }
     this.cache = { fetchedAt: Date.now(), snapshot }
@@ -70,17 +75,31 @@ export class FitDaysSession {
     await this.client.login(this.email, this.password)
   }
 
-  /** Another process sharing the store may have rotated the tokens; only log in again when it has not. */
-  private recoverSession = async (): Promise<void> => {
-    const stored = await this.store.load()
-    if (stored && stored.refreshToken !== this.client.session?.refreshToken) {
-      this.client.session = stored
-      return
-    }
+  private resetAndRelogin = async (): Promise<void> => {
+    this.cache = null
+    await this.store.clear()
+    this.client = this.createClient()
     await this.login()
   }
 }
 
-const isSessionRejected = (error: unknown): boolean =>
-  error instanceof FitDaysApiError &&
-  (error.code === REFRESH_TOKEN_INVALID_CODE || error.code === ACCESS_TOKEN_INVALID_CODE)
+const isRecoverableSessionError = (error: unknown): boolean => {
+  if (error instanceof FitDaysApiError) {
+    if (
+      error.code === REFRESH_TOKEN_INVALID_CODE ||
+      error.code === ACCESS_TOKEN_INVALID_CODE ||
+      error.code === 401 ||
+      error.code === 403
+    ) {
+      return true
+    }
+    if (error.message.includes('Non-JSON response: Internal Server Error')) {
+      return true
+    }
+  }
+  if (error instanceof Error) {
+    return error.message.includes('Non-JSON response: Internal Server Error') ||
+      error.message.includes('Not logged in:')
+  }
+  return false
+}

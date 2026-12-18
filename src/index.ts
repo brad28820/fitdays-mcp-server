@@ -20,13 +20,13 @@ const main = async (): Promise<void> => {
   }
 
   const store = new SessionStore(process.env.FITDAYS_SESSION_FILE || undefined)
-  const client = new FitDaysClient({
+  const createClient = (): FitDaysClient => new FitDaysClient({
     onSessionChange: (nextSession) => {
       void store.save(nextSession)
     },
     region,
   })
-  const session = new FitDaysSession(email, password, client, store)
+  const session = new FitDaysSession(email, password, createClient, store)
   const useHttp = Boolean(process.env.PORT) || process.env.MCP_TRANSPORT === 'http'
 
   if (useHttp) {
